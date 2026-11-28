@@ -1,0 +1,109 @@
+import os
+import glob
+import asyncio
+from playwright.async_api import async_playwright
+
+USER_DATA_DIR = r"D:\site\fonbet\chrome_profile"
+RECORDS_DIR = r"D:\site\fonbet\records"
+COLAB_NOTEBOOK_URL = "https://colab.research.google.com/github/i7allia/ii/blob/main/SRT"
+
+async def main():
+    audio_files = [os.path.abspath(f) for f in glob.glob(os.path.join(RECORDS_DIR, "*.mp3"))]
+    if not audio_files:
+        print(f"❌ В папке {RECORDS_DIR} нет файлов .mp3!")
+        return
+
+    print(f"Найдено файлов для отправки: {len(audio_files)}")
+
+    async with async_playwright() as p:
+        print("Запуск Chrome с вашим профилем...")
+        context = await p.chromium.launch_persistent_context(
+            user_data_dir=USER_DATA_DIR,
+            headless=False,
+            channel="chrome",
+            args=["--disable-blink-features=AutomationControlled"]
+        )
+
+        page = context.pages[0] if context.pages else await context.new_page()
+
+        print(f"Открываем блокнот: {COLAB_NOTEBOOK_URL}")
+        await page.goto(COLAB_NOTEBOOK_URL, wait_until="domcontentloaded", timeout=60000)
+
+        # Ждем загрузки шапки Colab
+        await page.wait_for_selector("colab-connect-button", timeout=60000)
+        print("Интерфейс Colab загружен.")
+
+        # 1. Проверяем подключение
+        connect_btn = page.locator("colab-connect-button #connect, colab-connect-button").first
+        try:
+            btn_text = await page.locator("colab-connect-button").first.inner_text()
+            if not any(k in btn_text.lower() for k in ["озу", "диск", "ram", "disk"]):
+                await connect_btn.click()
+                print("Нажата кнопка 'Подключиться'.")
+        except Exception:
+            pass
+
+        # 2. Ждем статуса готовности среды (ОЗУ / Диск)
+        print("Ожидаем готовности среды...")
+        for _ in range(30):
+            try:
+                status_text = await page.locator("colab-connect-button").first.inner_text()
+                if any(w in status_text.lower() for w in ["озу", "диск", "ram", "disk"]):
+                    print(f"✅ Среда готова: {status_text.strip().replace(chr(10), ' ')}")
+                    break
+            except Exception:
+                pass
+            await asyncio.sleep(1)
+
+        # 3. Запуск выполнения (Ctrl+F9)
+        print("Запускаем выполнение всех ячеек (Ctrl+F9)...")
+        await page.keyboard.press("Control+F9")
+
+        # 4. Нажатие на синюю кнопку "Выполнить" в модальном окне предупреждения
+        print("Проверяем окно подтверждения...")
+        await asyncio.sleep(1)
+        confirm_clicked = False
+        
+        # Перебираем селекторы кнопки "Выполнить"
+        confirm_btn = page.locator("md-dialog button:has-text('Выполнить'), md-dialog md-filled-button:has-text('Выполнить'), button:has-text('Выполнить'), [aria-label*='Выполнить']")
+        for _ in range(10):
+            if await confirm_btn.count() > 0 and await confirm_btn.first.is_visible():
+                await confirm_btn.first.click()
+                print("🎯 Нажата синяя кнопка 'Выполнить'!")
+                confirm_clicked = True
+                break
+            await asyncio.sleep(0.5)
+
+        # Если кнопка не кликнулась мышкой, жмем Enter
+        if not confirm_clicked:
+            await page.keyboard.press("Enter")
+
+        # 5. Ожидаем появления поля выбора файлов от files.upload()
+        print("Ожидаем появление кнопки выбора файлов (files.upload)...")
+        uploaded = False
+        
+        # Первая ячейка ставит !pip install openai-whisper (это занимает 20-40 сек), поэтому ждем до 90 сек
+        for attempt in range(45):
+            for frame in page.frames:
+                file_input = frame.locator("input[type='file']")
+                if await file_input.count() > 0:
+                    try:
+                        await file_input.first.set_input_files(audio_files)
+                        print(f"🎉 ВСЕ {len(audio_files)} ФАЙЛОВ ПЕРЕДАНЫ В COLAB! Пошла загрузка и транскрибация.")
+                        uploaded = True
+                        break
+                    except Exception:
+                        pass
+            if uploaded:
+                break
+            await asyncio.sleep(2)
+
+        if not uploaded:
+            print("⚠️ Окно загрузки файлов еще не появилось. Возможно, Colab еще устанавливает библиотеку whisper.")
+
+        print("\nСкрипт продолжает работу. Браузер будет открыт до завершения всех операций.")
+        while True:
+            await asyncio.sleep(10)
+
+if __name__ == "__main__":
+    asyncio.run(main())
